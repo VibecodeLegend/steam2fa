@@ -1,45 +1,24 @@
-import hmac
-import math
-import time
-import base64
-import hashlib
-
+from os import path
 import json
+import time
+
+from steamcom.client import SteamClient
+from steamcom.guard import generate_one_time_code\
+     as get_guard_code
+
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, simpledialog, messagebox
 
-import os
+class AppState:
+    def __init__(self):
+        self.mafile = None
+        self.mafile_path = None
+        self.client = None
+        self.code = None
 
-def get_guard_code(key, timestamp=None):
-    if timestamp is None:
-        timestamp = time.time()
-    
-    steam_guard_code_table = [50, 51, 52, 53, 54, 55, 56, 57, 66, 67, 68, 70, 71,
-                              72, 74, 75, 77, 78, 80, 81, 82, 84, 86, 87, 88, 89]
-    decoded_shared_secret = base64.b64decode(bytes(key, "utf-8"))
-    time_bytes = int(int(timestamp) / 30).to_bytes(8, byteorder="big")
-    time_left = 30 - int(timestamp) % 30
-    hmac_generator = hmac.new(decoded_shared_secret, time_bytes, hashlib.sha1)
-    hashed_data = hmac_generator.digest()
-    b = hashed_data[19] & 0xF
-    code_point = (hashed_data[b] & 0x7F) << 24 | \
-                 (hashed_data[b + 1] & 0xFF) << 16 | \
-                 (hashed_data[b + 2] & 0xFF) << 8 | \
-                 (hashed_data[b + 3] & 0xFF)
-    code_array = []
-    for i in range(5):
-        code_array.append(steam_guard_code_table[code_point % len(steam_guard_code_table)])
-        code_point = math.floor(code_point / len(steam_guard_code_table))
-    return ''.join(chr(i) for i in code_array), time_left
-
-#   UI
-
-active_mafile = None
-active_code = None
+state = AppState()
 
 def file_open():
-    global active_mafile
-    
     file_path = filedialog.askopenfilename(
         title="Select mafile",
         filetypes=[("Mafiles", "*.mafile")]
@@ -51,85 +30,202 @@ def file_open():
     try:
         with open(file_path, 'r') as f:
             data = json.load(f)
-            active_mafile = data["shared_secret"]
+            state.mafile = data
+            state.mafile_path = file_path
 
         root.title(data["account_name"])
         
         update_code()
 
     except Exception as e:
-        result_label.config(text="Error reading mafile")
+        result_label.config(text=f"Error reading mafile ({e})")
         timer_label.config(text=str(e))
 
 def tick():
-    global active_mafile
-    
     root.after(1000, tick)
     
-    if active_mafile is None:
+    if not state.mafile:
         return
 
     now = int(time.time())
     time_left = 30 - (now % 30)
-
     timer_label.config(text=f"Time left: {time_left}s")
 
     if time_left == 30 or time_left == 0:
         update_code()
     
 def update_code():
-    global active_code
-    global active_mafile
-
-    if active_mafile is None:
+    if not state.mafile:
         return
 
-    active_code = get_guard_code(active_mafile)[0]
-    result_label.config(text=f"Code: {active_code}")
-
-import os
-print("Working directory:", os.getcwd())
-print("Script directory:", os.path.dirname(os.path.abspath(__file__)))
+    state.code = get_guard_code(state.mafile["shared_secret"])
+    result_label.config(text=f"Code: {state.code}")
 
 def copy_code():
-    if active_code is None:
-        status_label.config(text="Error copying code")
+    if not state.code:
+        set_status("Error copying code", "error")
         return
 
     root.clipboard_clear()
-    root.clipboard_append(active_code)
+    root.clipboard_append(state.code)
     root.update()
 
-    status_label.config(text="Code copied to clipboard")
+    set_status("Code copied to clipboard", "ok")
 
+def make_client(data):
+    name = data["account_name"]
+    pw = data.get("password")
+    secret = data["shared_secret"]
+    identity_secret = data["identity_secret"]
+    session = data["Session"]
+
+    if not pw:
+        pw = ask_password(root)
+
+        if not pw:
+            set_status("Password entry cancelled", "info")
+            return None
+
+    try:       
+        client = SteamClient(
+            name, pw,
+            secret, identity_secret
+            )
+        client.login()
+
+        if client.was_login_executed:
+            if not data.get("password"):
+                save = messagebox.askyesno(
+                    "Save",
+                    "Save this password to the mafile?"
+                )
+
+                if save:
+                    data["password"] = pw
+                    try:
+                        with open(state.mafile_path, "w") as f:
+                            json.dump(data, f, indent=4)
+                        set_status("Password saved", "ok")
+                    except Exception as e:
+                        set_status(f"Error saving password ({e})", "error")
+            
+            return client
+        else:
+            set_status("Login unsuccessful, try again", "error")
+            return None
+
+    except Exception as e:
+        set_status(f"Login failed, try again ({e})", "error")
+        return None
+
+def ask_password(parent):
+    dialog = tk.Toplevel(parent)
+    dialog.title("Password required")
+    dialog.geometry("100x100")
+    dialog.resizable(False, False)
+    dialog.transient(parent)
+    dialog.grab_set()
+    dialog.attributes("-topmost", True)
+    dialog.iconbitmap(resource_path("icon.ico"))
+
+    parent.update_idletasks()
+    x = parent.winfo_rootx() + parent.winfo_width() // 2 - 100
+    y = parent.winfo_rooty() + parent.winfo_height() // 2 - 75
+    dialog.geometry(f"200x150+{x}+{y}")
+
+    tk.Label(dialog, text="Enter your password:").pack(pady=10)
+
+    pw_var = tk.StringVar()
+    entry = tk.Entry(dialog, textvariable=pw_var, show="*")
+    entry.pack(pady=5)
+    entry.focus()
+
+    result = {"value": None}
+
+    def submit():
+        result["value"] = pw_var.get()
+        dialog.destroy()
+
+    def cancel():
+        dialog.destroy()
+
+    entry.bind("<Return>", lambda event: submit())
+
+    tk.Button(dialog, text="OK", command=submit).pack(side="left", padx=10, pady=10)
+    tk.Button(dialog, text="Cancel", command=cancel).pack(side="right", padx=10, pady=10)
+
+    parent.wait_window(dialog)
+    return result["value"]
+
+def show_confirmations():
+    if not state.mafile:
+        set_status("Select an account first", "error")
+        return
+
+    if not state.client or\
+       state.client.username != state.mafile["account_name"]:
+        state.client = make_client(state.mafile)
+
+    if not state.client:
+        return
+
+    confirmations = state.client.confirmations.get_confirmations()
+    status = state.client.confirmations\
+             .respond_to_confirmations(confirmations)
+    if status:
+        set_status(f"Approved {len(confirmations)} confirmations", "ok")
+    else:
+        set_status(f"Error while approving confirmations", "error")
+
+def set_status(message, level="info", duration=6000):
+    colors = {"info": "black",  "ok": "green", "warning": "orange","error": "red"}
+    status_label.config(text=message, fg=colors.get(level, "black"))
+
+    if hasattr(set_status, "after_id"):
+        root.after_cancel(set_status.after_id)
+        
+    set_status.after_id = root.after(duration, lambda: status_label.config(text=''))
+    
 def resource_path(filename):
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+    return path.join(path.dirname(path.abspath(__file__)), filename)
 
 root = tk.Tk()
 root.title("Steam Authenticator")
-root.minsize(300, 200)
-root.maxsize(300, 200)
+root.minsize(300, 140)
+root.maxsize(300, 140)
 root.resizable(False, False)
 
-container = tk.Frame(root)
-container.pack(expand=True)
+main = tk.Frame(root, padx=6, pady=6)
+main.pack(fill="both", expand=True)
 
 root.iconbitmap(resource_path("icon.ico"))
 
-btn = tk.Button(container, text="Pick mafile", command=file_open)
-btn.grid(row = 0, column = 0, pady = (10,5))
+button_frame = tk.Frame(main)
+button_frame.pack(pady=(0, 5))
 
-copy_btn = tk.Button(container, text="Copy code", command=copy_code)
-copy_btn.grid(row = 1, column = 0, pady = 5)
+btn = tk.Button(button_frame, text="Load mafile", command=file_open)
+btn.pack(side="left", padx=2)
 
-status_label = tk.Label(container, text='')
-status_label.grid(row = 4, column = 0, pady = (5,10))
+copy_btn = tk.Button(button_frame, text="Copy", command=copy_code)
+copy_btn.pack(side="left", padx=2)
 
-result_label = tk.Label(container, text="Code: -")
-result_label.grid(row = 2, column = 0, pady = (15,5))
+confirm_btn = tk.Button(button_frame, text="Confirm trades", command=show_confirmations)
+confirm_btn.pack(side="left", padx=2)
 
-timer_label = tk.Label(container, text="")
-timer_label.grid(row = 3, column = 0)
+code_frame = tk.Frame(main)
+code_frame.pack(fill="x", pady=10)
+
+result_label = tk.Label(
+    main,
+    text="----"
+)
+result_label.pack(pady=(2, 2))
+
+timer_label = tk.Label(main, text="")
+timer_label.pack(anchor="w")
+
+status_label = tk.Label(main, text="")
+status_label.pack(anchor="w")
 
 tick()
 
